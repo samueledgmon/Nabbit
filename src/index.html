@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; connect-src 'self' blob: http://127.0.0.1:*; media-src 'self' file: blob: http://127.0.0.1:*; img-src 'self' https: data: nbcover: nbtheme: http://127.0.0.1:*; font-src 'self' data: nbtheme:" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; connect-src 'self' https: blob: http://127.0.0.1:*; media-src 'self' https: file: blob: http://127.0.0.1:*; img-src 'self' https: data: nbcover: nbtheme: http://127.0.0.1:*; font-src 'self' data: nbtheme:; frame-src 'self' https:" />
   <title>Nabbit</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -1527,6 +1527,11 @@ slsk://user/path/folder/   ·   a .csv or .txt list (drop it here)
       <canvas class="vp-glow" id="vp-glow" width="64" height="36" aria-hidden="true"></canvas>
       <div class="vp-stage" id="vp-stage" tabindex="0" aria-label="Video. Space: play or pause, arrows: seek and volume, ? for all keys">
         <video id="vp-video" preload="auto" playsinline></video>
+        <iframe id="vp-embed" class="vp-embed hidden" allowfullscreen allow="fullscreen *; picture-in-picture *; encrypted-media *" referrerpolicy="no-referrer-when-downgrade"></iframe>
+        <div class="vp-embed-bar hidden" id="vp-embed-bar">
+          <button type="button" class="vp-embed-back" id="vp-embed-back">‹ Back</button>
+          <button type="button" class="vp-embed-back" id="vp-embed-next">Next Source ⏭</button>
+        </div>
         <canvas class="vp-fx" id="vp-fx" aria-hidden="true"></canvas>
         <div class="vp-subs" id="vp-subs" aria-live="off"></div>
         <div class="vp-osd" id="vp-osd" role="status" aria-live="polite"></div>

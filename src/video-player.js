@@ -39,8 +39,15 @@
   let vol = 1, muted = false;
   try { vol = Math.min(1, Math.max(0, Number(localStorage.getItem('vp.vol') ?? 1))); muted = localStorage.getItem('vp.muted') === '1'; } catch { /* defaults */ }
 
+  function closeNativeEmbed() {
+    if ($('vp-embed')) { $('vp-embed').src = 'about:blank'; $('vp-embed').classList.add('hidden'); }
+    if ($('vp-embed-bar')) $('vp-embed-bar').classList.add('hidden');
+    if (api.vpEmbedClose) api.vpEmbedClose().catch(() => {});
+  }
+
   async function load(file, at) {
     if (!file) return;
+    closeNativeEmbed();
     const my = ++seq;
     saveProgress();
     if (cur) api.vpStop(cur.id);
@@ -1021,7 +1028,11 @@
   function goHome(on = true) {
     homeOn = on;
     $('vp').classList.toggle('home', on);
-    if (on) { if (cur && !video.paused && !mini()) video.pause(); homeSig = ''; paintHome(); pollDls(); } else { homeShow = null; homeChannel = null; }
+    if (on) {
+      closeNativeEmbed();
+      if (cur && !video.paused && !mini()) video.pause();
+      homeSig = ''; paintHome(); pollDls();
+    } else { homeShow = null; homeChannel = null; }
     placeGlow();
   }
   $('vp-home-btn').onclick = () => goHome(true);
@@ -1085,13 +1096,49 @@
   let folded = new Set();
   try { folded = new Set(JSON.parse(localStorage.getItem('vp.homeFold') || '[]')); } catch { /* none */ }
   let homeQ = '', homeAll = false, homeChannel = null, yt = null, dls = [];
+  let homeView = 'home', homeCatalogDetail = null, homeCatalogSeason = 1;
+  let vapiHome = null, vapiBookmarks = [], vapiPlugins = [], vapiCfg = null;
+  let discoverState = { source: 'auto', type: 'movie', genre: '', sortBy: 'trending', page: 1, q: '', items: [], hasMore: false, loading: false, error: '' };
   const homeEl = $('vp-home');
   const toolbar = h('div', 'vh-tools');
+  const navGroup = h('div', 'vh-nav');
+  const navBtns = {};
+  for (const [k, label] of [['home', 'Home'], ['discover', 'Discover'], ['watchlist', 'Watchlist']]) {
+    const b = h('button', `vh-tool${k === 'home' ? ' on' : ''}`, label);
+    b.type = 'button';
+    b.onclick = () => {
+      homeView = k;
+      homeCatalogDetail = null;
+      homeShow = null;
+      homeChannel = null;
+      for (const [kk, btn] of Object.entries(navBtns)) btn.classList.toggle('on', kk === k);
+      if (k === 'discover' && !discoverState.items.length) loadVapiDiscover(false);
+      if (k === 'watchlist') loadVapiBookmarks();
+      homeSig = '';
+      paintHome();
+    };
+    navBtns[k] = b;
+    navGroup.append(b);
+  }
+  const pluginsBtn = h('button', 'vh-tool', 'Plugins (0)');
+  pluginsBtn.type = 'button';
+  pluginsBtn.title = 'Connect streaming plugins to Nabbit endpoints';
+  pluginsBtn.onclick = () => openPluginModal();
   const qIn = h('input');
   qIn.type = 'search';
-  qIn.placeholder = 'Search your videos…';
-  qIn.setAttribute('aria-label', 'Search your videos');
-  qIn.oninput = () => { homeQ = qIn.value.trim().toLowerCase(); homeSig = ''; paintHome(); };
+  qIn.placeholder = 'Search videos & catalog…';
+  qIn.setAttribute('aria-label', 'Search your videos and catalog');
+  let discoverSearchT = 0;
+  qIn.oninput = () => {
+    homeQ = qIn.value.trim().toLowerCase();
+    if (homeView === 'discover') {
+      discoverState.q = qIn.value.trim();
+      clearTimeout(discoverSearchT);
+      discoverSearchT = setTimeout(() => loadVapiDiscover(false), 320);
+    }
+    homeSig = '';
+    paintHome();
+  };
   qIn.onkeydown = (e) => { if (e.key === 'Enter' && homeQ && !homeEl.querySelector('.vh-card')) goYouTube(qIn.value.trim()); if (e.key === 'Escape') { qIn.value = ''; qIn.oninput(); } };
   const sortSel = h('select');
   sortSel.setAttribute('aria-label', 'Sort videos');
@@ -1104,7 +1151,7 @@
   const followBtn = tbtn('+ Follow a channel', () => { followBox.classList.toggle('hidden'); if (!followBox.classList.contains('hidden')) fIn.focus(); }, 'New uploads from a YouTube channel or playlist, downloaded for you');
   const ytBtn = tbtn('', () => goYouTube(qIn.value.trim()));
   ytBtn.classList.add('vh-yt');
-  toolbar.append(qIn, ytBtn, sortSel, hideBtn, luckyBtn, followBtn);
+  toolbar.append(navGroup, qIn, ytBtn, sortSel, hideBtn, luckyBtn, followBtn, pluginsBtn);
   // Following a channel or playlist: its link, and how many of its newest to get now.
   const followBox = h('form', 'vh-follow hidden');
   const fIn = h('input');
@@ -1236,6 +1283,547 @@
     return l;
   }
   const headBtn = (label, fn) => { const b = h('button', 'vh-hbtn', label); b.type = 'button'; b.onclick = fn; return b; };
+
+  // ---------- FishyStream-style Backend API (video-api.js) ----------
+  async function loadVapiHome(force) {
+    if (!api.vapiHome) return;
+    const [hm, bms, pls, cfg] = await Promise.all([
+      api.vapiHome({ force: force === true }).catch(() => null),
+      api.vapiBookmarks().catch(() => []),
+      api.vapiPlugins().catch(() => []),
+      api.vapiConfig().catch(() => null),
+    ]);
+    if (hm) vapiHome = hm;
+    if (Array.isArray(bms)) vapiBookmarks = bms;
+    if (Array.isArray(pls)) {
+      vapiPlugins = pls;
+      pluginsBtn.textContent = `Plugins (${pls.length})`;
+    }
+    if (cfg) vapiCfg = cfg;
+    homeSig = '';
+    paintHome();
+  }
+
+  async function loadVapiBookmarks() {
+    if (!api.vapiBookmarks) return;
+    vapiBookmarks = await api.vapiBookmarks().catch(() => []);
+    homeSig = '';
+    paintHome();
+  }
+
+  async function loadVapiDiscover(more = false) {
+    if (!api.vapiDiscover) return;
+    discoverState.loading = true;
+    discoverState.error = '';
+    if (!more) { discoverState.page = 1; discoverState.items = []; }
+    else discoverState.page += 1;
+    homeSig = '';
+    paintHome();
+    try {
+      const r = await api.vapiDiscover({
+        source: discoverState.source,
+        type: discoverState.type,
+        genre: discoverState.genre,
+        sortBy: discoverState.sortBy,
+        page: discoverState.page,
+        limit: 24,
+        q: discoverState.q,
+      });
+      discoverState.items = more ? [...discoverState.items, ...(r.items || [])] : (r.items || []);
+      discoverState.hasMore = !!r.hasMore;
+    } catch (e) {
+      discoverState.error = clean(e);
+    }
+    discoverState.loading = false;
+    homeSig = '';
+    paintHome();
+  }
+
+  const isBookmarked = (id) => vapiBookmarks.some((b) => b._id === id);
+
+  async function toggleCatalogBookmark(item) {
+    if (!api.vapiBookmarkToggle || !item) return;
+    await api.vapiBookmarkToggle(item).catch(() => {});
+    vapiBookmarks = await api.vapiBookmarks().catch(() => vapiBookmarks);
+    homeSig = '';
+    paintHome();
+  }
+
+  function catalogCard(item, { dismissible = false } = {}) {
+    const p = h('div', 'vh-pic vh-poster');
+    if (item.posterUrl) {
+      const img = new Image();
+      img.className = 'in';
+      img.alt = '';
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.src = item.posterUrl;
+      img.onerror = () => img.remove();
+      p.append(img);
+    } else {
+      p.append(h('span', 'vh-ph', item.title));
+    }
+    if (item.new) p.append(h('span', 'vh-new', 'NEW'));
+    if (item.voteAverage) p.append(h('span', 'vh-dur', `★ ${item.voteAverage}`));
+    if (item.progress > 0 && item.progress < 1) bar(p, item.progress);
+    p.append(h('span', 'vh-play', '▶'));
+
+    const sub = [item.type === 'tv' ? 'TV' : 'Movie', item.year, (item.genre || []).slice(0, 2).join(', ')].filter(Boolean).join(' · ');
+    const c = card(item.title, sub, p, () => openCatalogDetail(item));
+    c.dataset.k = `cat:${item._id}`;
+
+    const bm = h('button', `vh-x${dismissible ? ' vh-x2' : ''}`, isBookmarked(item._id) ? '★' : '☆');
+    bm.type = 'button';
+    bm.title = isBookmarked(item._id) ? 'Remove from Watchlist' : 'Save to Watchlist (improves recommendations)';
+    bm.onclick = (e) => { e.stopPropagation(); toggleCatalogBookmark(item); };
+    p.append(bm);
+
+    if (dismissible) {
+      const no = h('button', 'vh-x', '✕');
+      no.type = 'button';
+      no.title = 'Not interested';
+      no.onclick = async (e) => {
+        e.stopPropagation();
+        await api.vapiRecsDismiss(item._id).catch(() => {});
+        if (vapiHome && vapiHome.recommendations) {
+          vapiHome.recommendations.items = vapiHome.recommendations.items.filter((x) => x._id !== item._id);
+        }
+        homeSig = '';
+        paintHome();
+      };
+      p.append(no);
+    }
+    return c;
+  }
+
+  async function openCatalogDetail(item) {
+    if (!item || !api.vapiDetail) return;
+    homeCatalogDetail = { loading: true, item, detail: null, episodes: [], sources: null, subtitles: null, season: 1 };
+    homeCatalogSeason = 1;
+    homeShow = null;
+    homeChannel = null;
+    homeSig = '';
+    if (homeOn) paintHome(); else goHome(true);
+    $('vp-home').scrollTop = 0;
+
+    try {
+      const det = await api.vapiDetail(item.type || 'movie', item._id);
+      if (!homeCatalogDetail || homeCatalogDetail.item._id !== item._id) return;
+      homeCatalogDetail.detail = det;
+      homeCatalogDetail.loading = false;
+      const [srcRes, epRes] = await Promise.all([
+        api.vapiSources({
+          type: det.isAnime ? 'anime' : det.type,
+          tmdbId: det.tmdbId,
+          imdbId: det.imdbId,
+          anilistId: det.anilistId,
+          season: det.type === 'tv' ? 1 : undefined,
+          episode: det.type === 'tv' ? 1 : undefined,
+          title: det.title,
+        }).catch(() => ({ sources: [], pluginsConnected: 0 })),
+        det.type === 'tv' ? api.vapiSeason(det.type, det._id, 1).catch(() => ({ episodes: [] })) : Promise.resolve({ episodes: [] }),
+      ]);
+      if (!homeCatalogDetail || homeCatalogDetail.item._id !== item._id) return;
+      homeCatalogDetail.sources = srcRes;
+      homeCatalogDetail.episodes = epRes.episodes || det.episodesList || [];
+      homeSig = '';
+      paintHome();
+    } catch (e) {
+      if (homeCatalogDetail && homeCatalogDetail.item._id === item._id) {
+        homeCatalogDetail.loading = false;
+        homeCatalogDetail.error = clean(e);
+        homeSig = '';
+        paintHome();
+      }
+    }
+  }
+
+  let activeEmbedQueue = [], activeEmbedIdx = 0, activeEmbedDet = null, activeEmbedEp = null, embedFallbackTimer = 0, embedStarted = false;
+  function clearEmbedTimer() { clearTimeout(embedFallbackTimer); embedFallbackTimer = 0; }
+  function embedStageBounds() {
+    const r = stage.getBoundingClientRect();
+    const topBar = 40;
+    return { x: r.left, y: r.top + topBar, width: Math.max(0, r.width), height: Math.max(0, r.height - topBar) };
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => {
+      const embBar = $('vp-embed-bar');
+      if (api.vpEmbedBounds && embBar && !embBar.classList.contains('hidden') && !homeOn) {
+        api.vpEmbedBounds(embedStageBounds()).catch(() => {});
+      }
+    }).observe(stage);
+  }
+  if (api.onVpEmbedEvent) {
+    api.onVpEmbedEvent((ev) => {
+      if (!ev) return;
+      const curSrc = activeEmbedQueue[activeEmbedIdx];
+      if (ev.type === 'loaded') {
+        embedStarted = true;
+        clearEmbedTimer();
+        if (curSrc && api.vapiProviderRate) api.vapiProviderRate(curSrc.pluginId, true, 0).catch(() => {});
+      } else if (ev.type === 'error' && activeEmbedQueue.length > 1) {
+        clearEmbedTimer();
+        if (curSrc && api.vapiProviderRate) api.vapiProviderRate(curSrc.pluginId, false, 0).catch(() => {});
+        if (activeEmbedIdx + 1 < activeEmbedQueue.length) {
+          activeEmbedIdx += 1;
+          osd(`Load failed (${ev.code}). Trying ${activeEmbedQueue[activeEmbedIdx].name}…`);
+          playCatalogSource(activeEmbedQueue[activeEmbedIdx], activeEmbedDet, activeEmbedEp);
+        }
+      }
+    });
+  }
+  window.addEventListener('message', (ev) => {
+    const emb = $('vp-embed');
+    if (!emb || emb.classList.contains('hidden')) return;
+    if (ev.source !== emb.contentWindow) return;
+    embedStarted = true;
+    clearEmbedTimer();
+  });
+  async function playBestCatalogSource(det, ep, preloaded) {
+    if (!det || !api.vapiSources) return;
+    let sources = Array.isArray(preloaded) ? preloaded : null;
+    if (!sources) {
+      osd('Checking plugins concurrently…');
+      const sr = await api.vapiSources({
+        type: det.isAnime ? 'anime' : det.type,
+        tmdbId: det.tmdbId,
+        imdbId: det.imdbId,
+        anilistId: det.anilistId,
+        season: ep ? (ep.seasonNumber || homeCatalogSeason) : (det.type === 'tv' ? 1 : undefined),
+        episode: ep ? ep.episodeNumber : (det.type === 'tv' ? 1 : undefined),
+        title: det.title,
+      }).catch(() => ({ sources: [] }));
+      sources = sr.sources || [];
+    }
+    if (!sources.length) {
+      osd('No plugins are actively serving this title.');
+      return;
+    }
+    activeEmbedQueue = sources;
+    activeEmbedDet = det;
+    activeEmbedEp = ep;
+    for (let i = 0; i < sources.length; i++) {
+      activeEmbedIdx = i;
+      const ok = await playCatalogSource(sources[i], det, ep);
+      if (ok) return;
+    }
+    osd('Could not start playback from any active plugin.');
+  }
+
+  async function playCatalogSource(src, det, ep) {
+    if (!src || !api.vapiScrape) return false;
+    osd(`Loading ${src.pluginName || src.pluginId}…`);
+    try {
+      const res = await api.vapiScrape({ url: src.url, pluginId: src.pluginId, source: src.server });
+      if (!res || !res.streamUrl) throw new Error('Plugin did not return a streamUrl.');
+      goHome(false);
+      stage.classList.add('has');
+      $('vp-empty').classList.add('hidden');
+      const emb = $('vp-embed'), embBar = $('vp-embed-bar'), embBack = $('vp-embed-back'), embNext = $('vp-embed-next');
+      if (res.mediaType === 'embed' && (api.vpEmbedOpen || emb)) {
+        video.pause();
+        video.removeAttribute('src');
+        clearEmbedTimer();
+        embedStarted = false;
+        if (embBar) embBar.classList.remove('hidden');
+        if (embBack) embBack.onclick = () => { clearEmbedTimer(); goHome(true); };
+        if (embNext) {
+          embNext.classList.toggle('hidden', activeEmbedQueue.length <= 1);
+          embNext.onclick = () => {
+            clearEmbedTimer();
+            if (!activeEmbedQueue.length) return;
+            activeEmbedIdx = (activeEmbedIdx + 1) % activeEmbedQueue.length;
+            playCatalogSource(activeEmbedQueue[activeEmbedIdx], activeEmbedDet || det, activeEmbedEp || ep);
+          };
+        }
+        if (api.vpEmbedOpen) {
+          if (emb) { emb.src = 'about:blank'; emb.classList.add('hidden'); }
+          requestAnimationFrame(() => api.vpEmbedOpen(res.streamUrl, embedStageBounds()).catch(() => {}));
+        } else if (emb) {
+          emb.referrerPolicy = src.referrerPolicy || 'no-referrer-when-downgrade';
+          emb.src = res.streamUrl;
+          emb.classList.remove('hidden');
+        }
+        // Verbatim FishyStream 15s auto-fallback if the embed player doesn't start
+        if (activeEmbedQueue.length > 1) {
+          embedFallbackTimer = setTimeout(() => {
+            if (embedStarted || (embBar && embBar.classList.contains('hidden'))) return;
+            if (api.vapiProviderRate) api.vapiProviderRate(src.pluginId, false, 0).catch(() => {});
+            if (activeEmbedIdx + 1 < activeEmbedQueue.length) {
+              activeEmbedIdx += 1;
+              osd(`${src.pluginName || src.pluginId} did not start. Trying ${activeEmbedQueue[activeEmbedIdx].name}…`);
+              playCatalogSource(activeEmbedQueue[activeEmbedIdx], activeEmbedDet || det, activeEmbedEp || ep);
+            }
+          }, 15000);
+        }
+      } else {
+        clearEmbedTimer();
+        closeNativeEmbed();
+        video.src = res.streamUrl;
+        video.play().catch(() => {});
+      }
+      if (api.vapiProgress && det) {
+        api.vapiProgress({
+          contentId: det._id,
+          title: det.title,
+          type: det.type,
+          posterUrl: det.posterUrl,
+          genre: det.genre,
+          tmdbId: det.tmdbId,
+          imdbId: det.imdbId,
+          anilistId: det.anilistId,
+          seasonNumber: ep ? ep.seasonNumber : undefined,
+          episodeNumber: ep ? ep.episodeNumber : undefined,
+          positionSeconds: 10,
+          durationSeconds: 3600,
+        }).catch(() => {});
+      }
+      return true;
+    } catch (e) {
+      osd(clean(e));
+      return false;
+    }
+  }
+
+  function paintCatalogDetail(el) {
+    const d = homeCatalogDetail;
+    const det = d.detail || d.item;
+    const top = h('div', 'vh-show-top');
+    const bg = h('div', 'vh-show-bg');
+    if (det.backdropUrl || det.posterUrl) bg.style.backgroundImage = `url("${det.backdropUrl || det.posterUrl}")`;
+    const back = h('button', 'vh-back', '‹ Back');
+    back.type = 'button';
+    back.onclick = () => { homeCatalogDetail = null; homeSig = ''; paintHome(); };
+
+    const metaBits = [det.type === 'tv' ? 'TV Series' : 'Movie', det.year, det.duration, det.voteAverage ? `★ ${det.voteAverage}` : '', (det.genre || []).join(', ')].filter(Boolean);
+    const activeSources = (d.sources && d.sources.sources) || [];
+    const btns = h('div', 'vh-ch-btns');
+    const playBtn = h('button', 'primary', d.loading ? 'Checking plugins…' : activeSources.length ? `▶ Play (${activeSources[0].name})` : '▶ Play');
+    playBtn.type = 'button';
+    playBtn.disabled = d.loading || !activeSources.length;
+    playBtn.onclick = () => playBestCatalogSource(det, det.type === 'tv' ? (d.episodes[0] || { seasonNumber: homeCatalogSeason, episodeNumber: 1 }) : null, det.type === 'tv' && homeCatalogSeason !== 1 ? null : activeSources);
+    const bmBtn = h('button', 'vh-hbtn', isBookmarked(det._id) ? '★ In Watchlist' : '☆ Add to Watchlist');
+    bmBtn.type = 'button';
+    bmBtn.onclick = () => toggleCatalogBookmark(det);
+    const plugBtn = h('button', 'vh-hbtn', 'Plugin Endpoints…');
+    plugBtn.type = 'button';
+    plugBtn.onclick = () => openPluginModal();
+    btns.append(playBtn, bmBtn, plugBtn);
+    top.append(bg, back, h('h2', null, det.title), h('p', null, metaBits.join(' · ')), btns);
+    el.append(top);
+
+    if (det.description) el.append(h('p', 'vh-cat-desc', det.description));
+
+    const [srcSec, srcBody, srcHd] = sec('Playback Sources (Actively Serving)', 'vh-sources');
+    if (d.sources && d.sources.checkedCount) {
+      srcHd.append(h('span', 'vh-count', `${activeSources.length} of ${d.sources.checkedCount} active`));
+    }
+    if (d.loading) {
+      srcBody.append(h('p', 'vh-none', 'Concurrently checking connected plugins…'));
+    } else if (d.error) {
+      srcBody.append(h('p', 'vh-err', d.error));
+    } else if (activeSources.length) {
+      for (const s of activeSources) {
+        const rel = s.rating && (s.rating.ok + s.rating.fail) > 0 ? `${Math.round(((s.rating.ok + 1) / (s.rating.ok + s.rating.fail + 2)) * 100)}%` : '';
+        const meta = [s.preferred ? '★' : '', rel, s.latencyMs != null ? `${s.latencyMs}ms` : ''].filter(Boolean).join(' · ');
+        const wrap = h('div', 'vh-src-chip');
+        const b = h('button', `vh-tool${s.preferred ? ' on' : ''}`, `▶ ${s.name}${meta ? ` (${meta})` : ''}`);
+        b.type = 'button';
+        b.onclick = () => playCatalogSource(s, det);
+        const prefBtn = h('button', 'vh-tool', s.preferred ? '★' : '☆');
+        prefBtn.type = 'button';
+        prefBtn.title = s.preferred ? 'Unpin preferred provider' : 'Prefer this provider first';
+        prefBtn.onclick = async () => {
+          if (!api.vapiProviderPrefsSet) return;
+          await api.vapiProviderPrefsSet({ preferId: s.pluginId });
+          openCatalogDetail(det);
+        };
+        const hideSrcBtn = h('button', 'vh-tool', '✕');
+        hideSrcBtn.type = 'button';
+        hideSrcBtn.title = 'Block this provider';
+        hideSrcBtn.onclick = async () => {
+          if (!api.vapiProviderPrefsSet) return;
+          await api.vapiProviderPrefsSet({ blockId: s.pluginId });
+          openCatalogDetail(det);
+        };
+        wrap.append(b, prefBtn, hideSrcBtn);
+        srcBody.append(wrap);
+      }
+    } else {
+      const note = h('div', 'vh-recs-note');
+      const btn = h('button', 'primary', 'Connect Plugin…');
+      btn.type = 'button';
+      btn.onclick = () => openPluginModal();
+      note.append(h('span', null, 'No connected plugins are actively serving this title right now. You can connect an external plugin endpoint in Plugins.'), btn);
+      srcBody.append(note);
+    }
+    el.append(srcSec);
+
+    if (det.type === 'tv' && (det.seasons || d.episodes.length)) {
+      const count = Math.max(1, Number(det.seasons) || 1);
+      const tabs = h('div', 'vh-tabs');
+      for (let sn = 1; sn <= Math.min(count, 25); sn++) {
+        const b = h('button', sn === homeCatalogSeason ? 'on' : null, `Season ${sn}`);
+        b.type = 'button';
+        b.onclick = async () => {
+          homeCatalogSeason = sn;
+          const r = await api.vapiSeason(det.type, det._id, sn).catch(() => ({ episodes: [] }));
+          if (homeCatalogDetail) { homeCatalogDetail.episodes = r.episodes || []; homeSig = ''; paintHome(); }
+        };
+        tabs.append(b);
+      }
+      el.append(tabs);
+      if (d.episodes.length) {
+        const epList = h('div', 'vh-eps');
+        for (const ep of d.episodes) {
+          const row = h('div', 'vh-ep');
+          const p = h('div', 'vh-pic');
+          const epImg = ep.stillUrl || det.backdropUrl || det.posterUrl;
+          if (epImg) {
+            const img = new Image(); img.className = 'in'; img.src = epImg; img.alt = ''; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer';
+            p.append(img);
+          } else {
+            p.append(h('span', 'vh-ph', `E${ep.episodeNumber}`));
+          }
+          const tx = h('div', 'vh-ep-t');
+          tx.append(h('b', null, `E${ep.episodeNumber} · ${ep.name}`), h('span', null, ep.overview || ep.airDate || ''));
+          row.append(p, tx);
+          row.onclick = () => playBestCatalogSource(det, ep);
+          epList.append(row);
+        }
+        el.append(epList);
+      }
+    }
+
+    if (det.related && det.related.length) {
+      const [rSec, rRow] = sec('More Like This', 'vh-row');
+      for (const rel of det.related.slice(0, 16)) rRow.append(catalogCard(rel));
+      el.append(rSec);
+    }
+  }
+
+  function paintDiscover(el) {
+    const bar2 = h('div', 'vh-disc-bar');
+    const mkSel = (opts, val, onChange) => {
+      const sel = h('select');
+      for (const [v, t] of opts) { const o = h('option', null, t); o.value = v; sel.append(o); }
+      sel.value = val;
+      sel.onchange = () => { onChange(sel.value); loadVapiDiscover(false); };
+      return sel;
+    };
+    bar2.append(
+      mkSel([['auto', 'Auto Source'], ['tmdb', 'TMDB (Movies/TV)'], ['anime', 'Anime (AniList)']], discoverState.source, (v) => { discoverState.source = v; }),
+      mkSel([['movie', 'Movies'], ['tv', 'TV Shows']], discoverState.type, (v) => { discoverState.type = v; }),
+      mkSel([['trending', 'Trending'], ['popular', 'Popular'], ['new', 'New Releases'], ['rating', 'Top Rated']], discoverState.sortBy, (v) => { discoverState.sortBy = v; }),
+      mkSel([['', 'All Genres'], ['action', 'Action'], ['adventure', 'Adventure'], ['animation', 'Animation'], ['comedy', 'Comedy'], ['crime', 'Crime'], ['drama', 'Drama'], ['fantasy', 'Fantasy'], ['horror', 'Horror'], ['mystery', 'Mystery'], ['romance', 'Romance'], ['sci-fi', 'Sci-Fi'], ['thriller', 'Thriller']], discoverState.genre, (v) => { discoverState.genre = v; }),
+    );
+    el.append(bar2);
+    if (discoverState.error) el.append(h('p', 'vh-err', discoverState.error));
+    const [s, grid] = sec(discoverState.q ? `Search: ${discoverState.q}` : 'Discover Catalog', 'vh-grid');
+    for (const item of discoverState.items) grid.append(catalogCard(item));
+    if (!discoverState.items.length && !discoverState.loading) grid.append(h('p', 'vh-none', 'No catalog items found.'));
+    el.append(s);
+    if (discoverState.loading) el.append(h('p', 'vh-none', 'Loading catalog…'));
+    if (discoverState.hasMore && !discoverState.loading) {
+      const more = h('button', 'vh-more', 'Load more');
+      more.type = 'button';
+      more.onclick = () => loadVapiDiscover(true);
+      el.append(more);
+    }
+  }
+
+  function paintWatchlist(el) {
+    const [s, grid, hd] = sec('Watchlist & Recommendation Seeds', 'vh-grid');
+    hd.append(h('span', 'vh-count', `${vapiBookmarks.length} saved`));
+    for (const item of vapiBookmarks) grid.append(catalogCard(item));
+    if (!vapiBookmarks.length) grid.append(h('p', 'vh-none', 'Star any movie, show, or anime on Home or Discover to save it here and personalise recommendations.'));
+    el.append(s);
+  }
+
+  async function openPluginModal() {
+    const cfg = await api.vapiConfig().catch(() => vapiCfg || {});
+    vapiPlugins = await api.vapiPlugins().catch(() => vapiPlugins);
+    const box = h('div', 'vh-modal');
+    const panel = h('div', 'vh-modal-p');
+    const close = () => box.remove();
+    box.onclick = (e) => { if (e.target === box) close(); };
+    box.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+
+    panel.append(
+      h('b', null, 'Streaming Plugin Endpoints & API'),
+      h('p', 'vh-modal-n', `Nabbit Video API: ${cfg.apiUrl || 'http://127.0.0.1:<port>/api'} · Endpoints: POST /api/plugins/register, GET /api/sources, GET /api/scrape, GET /api/subtitles`),
+    );
+
+    const tmdbRow = h('div', 'vh-plug-row');
+    const tmdbIn = h('input');
+    tmdbIn.type = 'password';
+    tmdbIn.placeholder = cfg.hasTmdbKey ? 'TMDB API Key configured (enter new to replace)' : 'Optional TMDB API Key (for Movies/TV catalog)';
+    const tmdbSave = h('button', 'vh-tool', 'Save Key');
+    tmdbSave.type = 'button';
+    tmdbSave.onclick = async () => {
+      await api.vapiConfigSet({ tmdbApiKey: tmdbIn.value.trim() }).catch(() => {});
+      tmdbIn.value = '';
+      loadVapiHome(true);
+      close();
+    };
+    tmdbRow.append(tmdbIn, tmdbSave);
+    panel.append(tmdbRow);
+
+    const listBox = h('div', 'vh-modal-l');
+    const renderList = () => {
+      listBox.textContent = '';
+      if (!vapiPlugins.length) {
+        listBox.append(h('p', 'vh-none', 'No streaming plugins connected.'));
+        return;
+      }
+      for (const pl of vapiPlugins) {
+        const row = h('div', 'vh-plug-item');
+        row.append(h('span', null, `${pl.name} (${pl.id}) · ${pl.endpoint}`), h('small', null, pl.capabilities.join(', ')));
+        const rm = h('button', 'vh-tool', 'Disconnect');
+        rm.type = 'button';
+        rm.onclick = async () => {
+          await api.vapiPluginUnregister(pl.id).catch(() => {});
+          vapiPlugins = await api.vapiPlugins().catch(() => []);
+          pluginsBtn.textContent = `Plugins (${vapiPlugins.length})`;
+          renderList();
+        };
+        row.append(rm);
+        listBox.append(row);
+      }
+    };
+    renderList();
+    panel.append(listBox);
+
+    const regForm = h('form', 'vh-plug-form');
+    const idIn = h('input'); idIn.placeholder = 'Plugin ID (e.g. my-stream-plugin)';
+    const nameIn = h('input'); nameIn.placeholder = 'Display Name';
+    const urlIn = h('input'); urlIn.type = 'url'; urlIn.placeholder = 'Endpoint URL (e.g. http://127.0.0.1:8787)';
+    const msg = h('span', 'vh-follow-msg');
+    const addBtn = h('button', 'primary', 'Connect Plugin');
+    addBtn.type = 'submit';
+    regForm.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api.vapiPluginRegister({ id: idIn.value.trim(), name: nameIn.value.trim() || idIn.value.trim(), endpoint: urlIn.value.trim(), capabilities: ['sources', 'resolve', 'subtitles'] });
+        vapiPlugins = await api.vapiPlugins().catch(() => []);
+        pluginsBtn.textContent = `Plugins (${vapiPlugins.length})`;
+        idIn.value = ''; nameIn.value = ''; urlIn.value = '';
+        msg.textContent = 'Connected.';
+        renderList();
+      } catch (err) { msg.textContent = clean(err); }
+    };
+    regForm.append(idIn, nameIn, urlIn, addBtn, msg);
+    panel.append(regForm);
+
+    const btns = h('div', 'vh-modal-b');
+    const doneBtn = h('button', 'ghost', 'Close');
+    doneBtn.type = 'button';
+    doneBtn.onclick = close;
+    btns.append(doneBtn);
+    panel.append(btns);
+    box.append(panel);
+    homeEl.append(box);
+  }
 
   // ---------- Recommendations (youtube-home.js): your YouTube home feed, or picks without signing in ----------
   // A card downloads the video and starts it when it's ready (⏱: into Watch later instead; ✕: not
@@ -1398,7 +1986,10 @@
 
   function paintHome() {
     if (!homeOn) return;
-    const sig = JSON.stringify([homeShow, homeSeason, homeChannel, homeQ, homePref, homeAll, [...folded], cur && cur.file, list && list.going.map((f) => [f.file, Math.round(f.t / 30)]),
+    const sig = JSON.stringify([homeView, homeCatalogDetail && [homeCatalogDetail.item._id, homeCatalogDetail.loading, homeCatalogSeason, homeCatalogDetail.episodes.length, homeCatalogDetail.sources && homeCatalogDetail.sources.sources.length],
+      vapiHome && [vapiHome.featured.length, vapiHome.continueWatching.length, vapiHome.recommendations.items.map((x) => x._id), vapiHome.shelves.map((s) => s.key)],
+      vapiBookmarks.map((b) => b._id), discoverState.page, discoverState.loading, discoverState.items.length, discoverState.error,
+      homeShow, homeSeason, homeChannel, homeQ, homePref, homeAll, [...folded], cur && cur.file, list && list.going.map((f) => [f.file, Math.round(f.t / 30)]),
       shows && shows.shows.map((x) => [x.key, x.watched, x.upNext]), shows && shows.rest.map((f) => [f.file, f.seen && f.seen.done]), shows && shows.folders,
       yt && [yt.follows.map((s) => [s.id, s.name, s.keep, s.days, s.quality, s.shorts, s.error, s.last]), Object.keys(yt.meta).length, yt.prefs],
       recs && [recs.mode, recs.signedIn, recs.busy, recs.error, recs.groups.map((g) => [g.key, g.items.map((x) => x.id).join()])], [...getting.keys()]]);
@@ -1407,7 +1998,7 @@
     const el = homeBody, keep = homeEl.scrollTop;
     const focusKey = document.activeElement && homeEl.contains(document.activeElement) ? document.activeElement.dataset.k : null;
     el.textContent = '';
-    const page = homeShow || homeChannel;
+    const page = homeShow || homeChannel || homeCatalogDetail;
     toolbar.classList.toggle('hidden', !!page);
     if (page) followBox.classList.add('hidden');
     hideBtn.setAttribute('aria-pressed', String(homePref.hide));
@@ -1415,8 +2006,11 @@
     sortSel.value = homePref.sort;
     ytBtn.classList.toggle('hidden', !homeQ);
     ytBtn.textContent = `Search YouTube for “${qIn.value.trim().slice(0, 40)}” ›`;
+    if (homeCatalogDetail) { paintCatalogDetail(el); return; }
     if (homeShow) { paintShowPage(el); return; }
     if (homeChannel) { paintChannelPage(el); return; }
+    if (homeView === 'discover') { paintDiscover(el); return; }
+    if (homeView === 'watchlist') { paintWatchlist(el); return; }
     const d = homeData();
     // What's open (paused while you're here), else the big picture: what to carry on with
     if (!homeQ && cur && !cur.follow) {
@@ -1446,6 +2040,40 @@
         go.onclick = () => load(pickHero.file);
         hero.append(bg, h('small', null, pickHero.small), h('h2', null, pickHero.title), h('p', null, pickHero.sub), go);
         el.append(hero);
+      } else if (vapiHome && vapiHome.featured && vapiHome.featured.length) {
+        const feat = vapiHome.featured[0];
+        const hero = h('div', 'vh-hero');
+        const bg = h('div', 'vh-hero-bg');
+        if (feat.backdropUrl || feat.posterUrl) bg.style.backgroundImage = `url("${feat.backdropUrl || feat.posterUrl}")`;
+        const go = h('button', 'primary', '▶ View Details');
+        go.type = 'button';
+        go.dataset.k = 'hero';
+        go.onclick = () => openCatalogDetail(feat);
+        hero.append(bg, h('small', null, 'Featured'), h('h2', null, feat.title), h('p', null, feat.description ? feat.description.slice(0, 140) : (feat.genre || []).join(' · ')), go);
+        el.append(hero);
+      }
+    }
+    // FishyStream-style Catalog Continue Watching, Picked For Your Queue & Shelves
+    if (!homeQ && vapiHome) {
+      if (vapiHome.continueWatching && vapiHome.continueWatching.length) {
+        const [s, row] = sec('Continue Watching (Catalog)', 'vh-row');
+        for (const item of vapiHome.continueWatching) row.append(catalogCard(item));
+        el.append(s);
+      }
+      if (vapiHome.recommendations && vapiHome.recommendations.items && vapiHome.recommendations.items.length) {
+        const [s, row, hd] = sec('Picked For Your Queue', 'vh-row');
+        if (vapiHome.recommendations.topGenres && vapiHome.recommendations.topGenres.length) {
+          hd.append(h('span', 'vh-count', vapiHome.recommendations.topGenres.join(' · ')));
+        }
+        hd.append(headBtn('Refresh', async (e) => { e.target.textContent = 'Refreshing…'; await loadVapiHome(true); }));
+        for (const item of vapiHome.recommendations.items) row.append(catalogCard(item, { dismissible: true }));
+        el.append(s);
+      }
+      for (const sh of vapiHome.shelves || []) {
+        if (!sh.items || !sh.items.length) continue;
+        const [s, row] = sec(sh.title, 'vh-row');
+        for (const item of sh.items.slice(0, 24)) row.append(catalogCard(item));
+        el.append(s);
       }
     }
     // Downloading now (painted on its own as it goes: paintDls)
@@ -2097,6 +2725,7 @@
       (api.ytHome ? api.ytHome() : Promise.resolve(null)).catch(() => null)]);
     list = l; shows = sh; yt = y;
     loadRecs();
+    loadVapiHome(force);
     paintList();
   }
   const size = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);

@@ -1,5 +1,7 @@
+
 // Nabbit — main process
-const { app, BrowserWindow, ipcMain, dialog, shell, net, Menu, Tray, nativeImage, Notification, nativeTheme, safeStorage, globalShortcut } = require('electron');
+const { app, BrowserWindow, WebContentsView, session, ipcMain, dialog, shell, net, Menu, Tray, nativeImage, Notification, nativeTheme, safeStorage, globalShortcut } = require('electron');
+app.setMaxListeners(30);
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -403,10 +405,9 @@ function createWindow() {
   });
   // Errors from the window (and the cover loop's lookups) kept in userData/app-errors.txt, for finding
   // out what went wrong after the fact (the newest 256 KB).
-  win.webContents.on('console-message', (e, level, message, line, src) => {
-    const lv = e && e.level !== undefined ? e.level : level;
-    if (!(lv === 'error' || lv === 3)) return;
-    errLog(`${(e && e.message) || message} (${String((e && e.sourceId) || src || '').split('/').pop()}:${(e && e.lineNumber) || line || ''})`);
+  win.webContents.on('console-message', (e) => {
+    if (!(e && (e.level === 'error' || e.level === 3))) return;
+    errLog(`${e.message || ''} (${String(e.sourceId || '').split('/').pop()}:${e.lineNumber || ''})`);
   });
   win.webContents.on('render-process-gone', (_e, d) => errLog(`Window crashed: ${d && d.reason}`));
   win.setMenuBarVisibility(false);
@@ -433,7 +434,8 @@ function createWindow() {
   // Links never open inside the app window: http(s) links go to the default browser.
   // The pop-outs (src/popout.js: the visualizer, lyrics, the mini library) are the exception: a blank
   // window of the page's own named "nabbit-pop-…", a view of the page moved into it.
-  win.webContents.setWindowOpenHandler(({ url, frameName }) => {
+  win.webContents.setWindowOpenHandler((details) => {
+    const { url, frameName, frame } = details;
     if (url === 'about:blank' && /^nabbit-pop-[a-z-]+$/.test(frameName || '')) {
       const b = (readSettings().popBounds || {})[frameName];
       return {
@@ -446,7 +448,8 @@ function createWindow() {
         },
       };
     }
-    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    const fromMain = !!(frame && frame === win.webContents.mainFrame);
+    if (fromMain && /^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
   // A pop-out: kept where you put it; F11 full screen; this page at full speed while any is open
@@ -13158,9 +13161,102 @@ ytHome = require('./youtube-home.js').setup({
   cookieFile: () => ytCookieFile({ always: true }),
   win: () => win,
 });
-const { vpLib, videoMoves, ytMovingSet } = require('./video-main.js')({
+let vapi = null;
+const { vpLib, videoMoves, ytMovingSet, vpServer, vpServerInfo } = require('./video-main.js')({
   app, ipcMain, dialog, FFMPEG, FFPROBE, bgSpawn, downloadDir, isFile, uniquePath, libKnown, libLoad, libSave, win: () => win,
+  vapiHttp: (req, res, u) => (vapi ? vapi.handleHttp(req, res, u) : false),
 });
+vapi = require('./video-api.js').setup({
+  app, ipcMain, net, getServerInfo: vpServerInfo,
+});
+vpServer().catch(() => {});
+
+// Isolated WebContentsView for embed streaming providers: blocks pop-ups/browser tabs,
+// ad scripts, and avoids file:// ancestorOrigin white screens.
+const EMBED_AD_RE = /(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|popads\.net|popcash\.net|propellerads\.com|adsterra|monetag|acscdn\.com|onclickalgo|histats\.com|adnxs\.com|exoclick\.com|juicyads\.com|trafficjunky|hilltopads|clickadu|tsyndicate|realsrv\.com|betterbanners)/i;
+let vpEmbedView = null;
+let vpEmbedFilterReady = false;
+function vpEmbedDestroy() {
+  if (!vpEmbedView) return;
+  try { if (win && !win.isDestroyed()) win.contentView.removeChildView(vpEmbedView); } catch { /* gone */ }
+  try { vpEmbedView.webContents.close(); } catch { /* gone */ }
+  vpEmbedView = null;
+}
+ipcMain.handle('vp-embed-open', (_e, url, bounds) => {
+  if (!win || win.isDestroyed()) return false;
+  let parsed;
+  try { parsed = new URL(String(url || '')); } catch { return false; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+
+  const ses = session.fromPartition('embed-player');
+  if (!vpEmbedFilterReady) {
+    vpEmbedFilterReady = true;
+    ses.webRequest.onBeforeRequest((details, cb) => {
+      if (EMBED_AD_RE.test(details.url)) {
+        errLog(`[Embed ad blocked] ${details.url.slice(0, 180)}`);
+        send('vp-embed-event', { type: 'popup-blocked', url: details.url });
+        cb({ cancel: true });
+        return;
+      }
+      cb({});
+    });
+  }
+
+  if (!vpEmbedView) {
+    vpEmbedView = new WebContentsView({
+      webPreferences: {
+        partition: 'embed-player',
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    vpEmbedView.setBackgroundColor('#000000');
+    const wc = vpEmbedView.webContents;
+    wc.setWindowOpenHandler(({ url: popUrl }) => {
+      errLog(`[Embed popup blocked] ${String(popUrl || '').slice(0, 200)}`);
+      send('vp-embed-event', { type: 'popup-blocked', url: popUrl });
+      return { action: 'deny' };
+    });
+    wc.on('will-navigate', (ev, navUrl) => {
+      if (EMBED_AD_RE.test(navUrl)) {
+        ev.preventDefault();
+        errLog(`[Embed redirect blocked] ${navUrl.slice(0, 200)}`);
+        send('vp-embed-event', { type: 'popup-blocked', url: navUrl });
+      }
+    });
+    wc.on('did-fail-load', (_ev, code, desc, failUrl) => {
+      if (code === -3) return;
+      errLog(`[Embed load failed] ${code} ${desc} (${failUrl})`);
+      send('vp-embed-event', { type: 'error', code, desc, url: failUrl });
+    });
+    wc.on('did-finish-load', () => {
+      send('vp-embed-event', { type: 'loaded', url: wc.getURL() });
+    });
+    wc.on('console-message', (ev) => {
+      if (ev && (ev.level === 'error' || ev.level === 3)) errLog(`[Embed console] ${ev.message || ''}`);
+    });
+    win.contentView.addChildView(vpEmbedView);
+  }
+  if (bounds && bounds.width > 0 && bounds.height > 0) {
+    vpEmbedView.setBounds({
+      x: Math.round(bounds.x), y: Math.round(bounds.y),
+      width: Math.round(bounds.width), height: Math.round(bounds.height),
+    });
+  }
+  vpEmbedView.webContents.loadURL(parsed.toString()).catch(() => {});
+  return true;
+});
+ipcMain.handle('vp-embed-bounds', (_e, bounds) => {
+  if (!vpEmbedView || !bounds) return false;
+  if (bounds.width <= 0 || bounds.height <= 0) return false;
+  vpEmbedView.setBounds({
+    x: Math.round(bounds.x), y: Math.round(bounds.y),
+    width: Math.round(bounds.width), height: Math.round(bounds.height),
+  });
+  return true;
+});
+ipcMain.handle('vp-embed-close', () => { vpEmbedDestroy(); return true; });
 
 // ---------- Compressor ----------
 // Files and folders (folders searched 5 levels deep, at most 500 files) → what the queue shows.

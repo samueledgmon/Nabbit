@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 
 // main.js and the parts split out of it (they register on the same ipcMain)
-const MAIN = ['main.js', 'video-main.js', 'youtube-home.js'].map((f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n');
+const MAIN = ['main.js', 'video-main.js', 'youtube-home.js', 'video-api.js'].map((f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n');
 test('main.js: one handler per channel', () => {
   const s = MAIN;
   const seen = new Map();

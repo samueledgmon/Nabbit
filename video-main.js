@@ -95,8 +95,11 @@ module.exports = function setupVideo(ctx) {
   function vpServer() {
     if (vpSrv) return Promise.resolve(vpPort);
     return new Promise((resolve, reject) => {
-      const srv = http.createServer((req, res) => {
+      const srv = http.createServer(async (req, res) => {
         const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname.startsWith('/api/') && typeof ctx.vapiHttp === 'function') {
+          try { if (await ctx.vapiHttp(req, res, u)) return; } catch { res.writeHead(500); res.end(); return; }
+        }
         // A seek bar preview: /t/<key>/<video id>/<n>.jpg
         const tm = /^\/t\/([0-9a-f]{32})\/([0-9a-f]{16})\/(\d{1,3})\.jpg$/.exec(u.pathname);
         if (tm) {
@@ -600,5 +603,5 @@ module.exports = function setupVideo(ctx) {
     const r = await dialog.showOpenDialog(W(), { title: 'Open a video', properties: ['openFile'], filters: [{ name: 'Videos', extensions: vpLib.VIDEO_EXT }, { name: 'All files', extensions: ['*'] }] });
     return r.canceled ? null : r.filePaths[0];
   });
-  return { vpLib, videoMoves, ytMovingSet };
+  return { vpLib, videoMoves, ytMovingSet, vpServer, vpServerInfo: () => ({ port: vpPort, baseUrl: vpPort ? `http://127.0.0.1:${vpPort}` : '' }) };
 };
